@@ -479,10 +479,13 @@ there keep their new names. Records written before this (no "core", or "default"
 still run in hc's default core, side by side with nothing else of theirs adopted.
 
 A workspace closed from Moshi ("Close workspace") disappears from the document and
-its terminals end. hc keeps the document on disk across reboots, so a workspace in
-a running record but missing from the document was closed on purpose: it is
-marked "closed", stays closed through stops and reboots, keeps its Claude IDs, and
-comes back with `hsc NAME WORKSPACE`. A tab closed in Moshi is dropped, as herdr does.
+its terminals end. hsc reads that from the document only while the session runs
+(any hsc verb on it, or a Claude starting in it): a workspace in a running record but
+missing from the document is then marked "closed", stays closed through stops and
+reboots, keeps its Claude IDs, and comes back with `hsc NAME WORKSPACE`. A tab closed
+in Moshi is dropped, as herdr does. After a reboot or restart the document is not read
+for closes: terminals ending also empty it, and that once closed open workspaces. So a
+workspace closed in Moshi with nothing run on the session before a reboot comes back.
 
 Claude session IDs are kept current by `hs-hc hook start|end`, wired as Claude
 Code SessionStart/SessionEnd hooks. The record is correct at every moment, so a
@@ -797,7 +800,7 @@ def running_spaces(rec: dict, live: list[dict]) -> set:
     return out
 
 
-def sync(rec: dict, live: list[dict]) -> None:
+def sync(rec: dict, live: list[dict], removals: bool = True) -> None:
     """Bring the record in line with what is really there.
 
     Drops terminal addresses that are no longer live (after a reboot hc hands
@@ -805,7 +808,14 @@ def sync(rec: dict, live: list[dict]) -> None:
     workspaces closed in Moshi; in the session's own core it also adopts spaces
     and tabs made in Moshi, follows renames, and drops tabs closed there. Nothing
     is inferred when none of the open spaces is in the document: a missing or
-    reset document says nothing about what the person closed."""
+    reset document says nothing about what the person closed.
+
+    removals=False adopts and renames but never closes a workspace or drops a
+    tab. Callers pass it whenever the session's terminals ended without the
+    person closing anything (a reboot, a restart, a Claude exiting at shutdown):
+    as terminals end, the document loses their tabs and spaces, so what is
+    missing from it then is not what was closed. On 2026-11-18 and 2026-11-30 a
+    boot restore read such a document and closed workspaces that were open."""
     by_addr = {t["address"]: t for t in live}
     for _, tab in tabs(rec):
         if tab.get("terminal") not in by_addr:
@@ -821,7 +831,7 @@ def sync(rec: dict, live: list[dict]) -> None:
     if open_ws and not any(ws["space"] in ids for ws in open_ws):
         return
     running = running_spaces(rec, live)
-    for ws in open_ws:
+    for ws in open_ws if removals else []:
         if ws["space"] not in ids and ws["space"] not in running:
             ws["closed"] = True
             for t in ws["tabs"]:
@@ -856,6 +866,8 @@ def sync(rec: dict, live: list[dict]) -> None:
             if term in by_addr:
                 tab["terminal"] = term
             kept.append(tab)
+        if not removals:
+            kept += [t for t in ws["tabs"] if not any(t is k for k in kept)]
         ws["tabs"] = kept
 
 
@@ -1017,10 +1029,11 @@ def new_workspace(path: str) -> dict:
     return {"name": name, "cwd": p, "tabs": [{"name": name, "cwd": p}]}
 
 
-def open_session(name: str, cwd: str, wsname: str | None = None):
+def open_session(name: str, cwd: str, wsname: str | None = None, boot: bool = False):
     """Restore or create a session without attaching; with wsname, reopen that
     workspace, or add one if wsname is a folder. Returns the record, the terminal
-    to attach to, and the names of its closed workspaces."""
+    to attach to, and the names of its closed workspaces. boot: called by
+    restore-all, where the document is never evidence of a close."""
     with locked():
         rec = load(name)
         if rec is None:
@@ -1037,7 +1050,12 @@ def open_session(name: str, cwd: str, wsname: str | None = None):
         # that hc brought back on its own (with a shell where Claude was).
         global KEPT
         KEPT = {t["address"] for t in live} if started else set()
-        sync(rec, live)
+        # Closes are read from the document only while the session was already
+        # running here. A core just started (reboot, after hsc x) or one with
+        # nothing live (a restart, whose take_down synced before ending them)
+        # holds a document trimmed by terminals ending, not by the person; at boot
+        # Moshi may have started the core first, so `started` alone can't tell.
+        sync(rec, live, removals=not boot and not started and bool(live))
         rec["stopped"] = False
         running = running_spaces(rec, live)
         def missing(ws):  # sync cleared every terminal that is not live
@@ -1440,7 +1458,7 @@ def cmd_restore_all() -> None:
             print(f"hs: {name} is already running")
             continue
         try:
-            _, _, closed = open_session(name, rec["workspaces"][0]["cwd"])
+            _, _, closed = open_session(name, rec["workspaces"][0]["cwd"], boot=True)
         except (HcError, KeyError, IndexError) as e:
             print(f"hs: could not restore {name}: {e}", file=sys.stderr)
             failed += 1
@@ -1494,7 +1512,9 @@ def cmd_hook(kind: str) -> None:
             return None
         tab = find()
         if tab is None and dedicated(rec):
-            sync(rec, live_terminals(rec))  # adopt the tab Moshi just made
+            # Adopt the tab Moshi just made. Only at start: SessionEnd also fires
+            # for every Claude at shutdown, while the document is losing tabs.
+            sync(rec, live_terminals(rec), removals=kind == "start")
             tab = find()
         if tab is None:
             return

@@ -180,13 +180,31 @@ cat > "$HS_HC_STATE/multi.json" <<JSON
 JSON
 hsc multi >/dev/null
 like "both workspaces open" "$(spaces multi)" "b:"
+# A reboot empties the document as terminals end (2026-11-30: one space survived,
+# the others vanished): what is missing then was not closed, and comes back.
+kill_all multi; drop_space multi b
+: > "$HS_FAKESH_LOG"
+out="$(hsc multi)"; sleep 0.5
+is   "reboot-trimmed doc closes nothing" "$(rec multi 'r["workspaces"][1].get("closed")')" "None"
+like "reboot-trimmed workspace resumes" "$(cat "$HS_FAKESH_LOG")" "claude --resume sid-b"
+like "reboot-trimmed space republished" "$(spaces multi)" "b:"
+# The same at boot: the core went down with b already gone from the document and
+# a still in it (today's shape), and restore-all brings the session back.
+drop_space multi b; HC_SESSION="${PFX}multi" hc server stop >/dev/null 2>&1; sleep 0.5
+: > "$HS_FAKESH_LOG"
+python3 "$LIBABS" restore-all >/dev/null 2>&1; sleep 0.5
+is   "boot closes nothing" "$(rec multi 'r["workspaces"][1].get("closed")')" "None"
+like "boot resumes the trimmed workspace" "$(cat "$HS_FAKESH_LOG")" "claude --resume sid-b"
+# Closed in Moshi while running: read on the next hsc verb, then sticky.
 drop_space multi b
 like "rm refuses an open workspace" "$(hsc rm multi a)" "is open"
-# A reboot: every terminal ends and nothing runs hsc x. The doc survives it.
+out="$(hsc multi)"
+like "closed workspace is reported" "$out" "closed in multi: b"
+# A reboot: every terminal ends and nothing runs hsc x.
 kill_all multi
 : > "$HS_FAKESH_LOG"
 out="$(hsc multi)"; sleep 0.5
-like "closed workspace is reported" "$out" "closed in multi: b"
+like "closed workspace is still reported" "$out" "closed in multi: b"
 like "open workspace restored" "$(cat "$HS_FAKESH_LOG")" "claude --resume sid-a"
 is   "closed workspace stays closed" "$(grep -c sid-b "$HS_FAKESH_LOG")" "0"
 is   "record marks it closed" "$(rec multi 'r["workspaces"][1].get("closed")')" "True"
